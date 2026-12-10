@@ -1,0 +1,12 @@
+diff --git a/src/burner/qt/run.cpp b/src/burner/qt/run.cpp
+index 3072c29..569d280 100644
+--- a/src/burner/qt/run.cpp
++++ b/src/burner/qt/run.cpp
+@@ -13,6 +13,7 @@ INT32 bRunPause = 0;
+ INT32 bAltPause = 0;
+ 
+ INT32 bAlwaysDrawFrames = 0;
++int counter = 0;
+ 
+ bool bShowFPS = false;
+ bool bShowFrameTime = false;

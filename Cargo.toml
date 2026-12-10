@@ -1,0 +1,16 @@
+[package]
+name = "fightcade-native"
+version = "0.1.0"
+edition = "2021"
+description = "Native GTK4 client groundwork for Fightcade on Linux"
+
+[dependencies]
+ggpo-sys = { path = "vendor/ggpo-sys" }
+gtk = { package = "gtk4", version = "0.9" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+futures-util = "0.3"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }

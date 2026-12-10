@@ -1,0 +1,806 @@
+diff --git a/src/burner/qt/fightcade_ggpo.cpp b/src/burner/qt/fightcade_ggpo.cpp
+new file mode 100644
+index 0000000..267d360
+--- /dev/null
++++ b/src/burner/qt/fightcade_ggpo.cpp
+@@ -0,0 +1,555 @@
++#ifndef __cdecl
++#define __cdecl
++#endif
++
++#include "fightcade_ggpo.h"
++
++#include "burner.h"
++#include "ggponet.h"
++
++#include <arpa/inet.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++extern INT32 kNetGame;
++
++namespace {
++
++constexpr UINT32 STATE_MAGIC = 0x46434750;
++constexpr std::size_t MAX_INPUT_BYTES = 96;
++
++struct StateHeader {
++	UINT32 magic;
++	UINT32 frame;
++	UINT32 state_size;
++};
++
++struct InputLayout {
++	std::vector<UINT32> players[2];
++	std::vector<UINT32> common;
++	std::vector<UINT32> dips;
++	std::size_t bit_bytes = 0;
++};
++
++GGPOSession* session = nullptr;
++GGPOPlayerHandle local_handle = GGPO_INVALID_HANDLE;
++int input_size = 0;
++InputLayout input_layout;
++
++void set_error(char* error, std::size_t error_size, const char* message)
++{
++	if (error && error_size) {
++		std::snprintf(error, error_size, "%s", message);
++	}
++}
++
++bool starts_with_player(const char* name, int player)
++{
++	return name && (name[0] == 'P' || name[0] == 'p') && name[1] == '0' + player;
++}
++
++bool is_network_common(const char* name)
++{
++	return name
++		&& std::strcmp(name, "Reset") != 0
++		&& std::strcmp(name, "Diagnostic") != 0
++		&& std::strcmp(name, "Service") != 0
++		&& std::strcmp(name, "Tilt") != 0
++		&& std::strcmp(name, "Test") != 0;
++}
++
++bool get_input_info(UINT32 index, BurnInputInfo& info, char* error, std::size_t error_size)
++{
++	info = {};
++	if (BurnDrvGetInputInfo(&info, index)) {
++		set_error(error, error_size, "FBNeo could not read the selected game's input layout.");
++		return false;
++	}
++	if (!info.pVal) {
++		set_error(error, error_size, "FBNeo reported a game input without storage.");
++		return false;
++	}
++	return true;
++}
++
++bool build_input_map(char* error, std::size_t error_size)
++{
++	input_layout = {};
++	UINT32 cursor = 0;
++	for (int player = 1; player <= 4; player++) {
++		while (cursor < nGameInpCount) {
++			BurnInputInfo info = {};
++			if (!get_input_info(cursor, info, error, error_size)) {
++				return false;
++			}
++			if (!starts_with_player(info.szName, player)) {
++				break;
++			}
++			if (player <= 2) {
++				input_layout.players[player - 1].push_back(cursor);
++			}
++			cursor++;
++		}
++	}
++
++	while (cursor < nGameInpCount) {
++		BurnInputInfo info = {};
++		if (!get_input_info(cursor, info, error, error_size)) {
++			return false;
++		}
++		if (info.nType & BIT_GROUP_CONSTANT) {
++			break;
++		}
++		input_layout.common.push_back(cursor++);
++	}
++
++	while (cursor < nGameInpCount) {
++		BurnInputInfo info = {};
++		if (!get_input_info(cursor, info, error, error_size)) {
++			return false;
++		}
++		input_layout.dips.push_back(cursor++);
++	}
++
++	if (input_layout.players[0].empty()
++		|| input_layout.players[0].size() != input_layout.players[1].size()) {
++		set_error(error, error_size, "The selected game does not expose matching P1/P2 input layouts.");
++		return false;
++	}
++	for (std::size_t i = 0; i < input_layout.players[0].size(); i++) {
++		BurnInputInfo p1 = {};
++		BurnInputInfo p2 = {};
++		if (!get_input_info(input_layout.players[0][i], p1, error, error_size)
++			|| !get_input_info(input_layout.players[1][i], p2, error, error_size)) {
++			return false;
++		}
++		if (p1.nType != BIT_DIGITAL || p2.nType != BIT_DIGITAL) {
++			set_error(error, error_size, "Analog FBNeo inputs are not supported by this direct-netplay adapter.");
++			return false;
++		}
++	}
++	for (UINT32 index : input_layout.common) {
++		BurnInputInfo info = {};
++		if (!get_input_info(index, info, error, error_size)) {
++			return false;
++		}
++		if (info.nType != BIT_DIGITAL) {
++			set_error(error, error_size, "The selected game's shared inputs are not digital.");
++			return false;
++		}
++	}
++	for (UINT32 index : input_layout.dips) {
++		BurnInputInfo info = {};
++		if (!get_input_info(index, info, error, error_size)) {
++			return false;
++		}
++	}
++
++	input_layout.bit_bytes = (input_layout.players[0].size() + input_layout.common.size() + 7) / 8;
++	input_size = static_cast<int>(input_layout.bit_bytes + input_layout.dips.size() + 1);
++	if (input_size <= 0 || static_cast<std::size_t>(input_size) > MAX_INPUT_BYTES / 4) {
++		set_error(error, error_size, "The selected FBNeo game exceeds Fightcade's input packet size.");
++		return false;
++	}
++	return true;
++}
++
++bool capture_input(unsigned char* output)
++{
++	std::memset(output, 0, static_cast<std::size_t>(input_size));
++	std::size_t bit = 0;
++	// Fightcade's network path captures the P1 bank, then maps it to the local player slot.
++	for (UINT32 index : input_layout.players[0]) {
++		BurnInputInfo info = {};
++		if (!get_input_info(index, info, nullptr, 0)) {
++			return false;
++		}
++		if (*info.pVal) {
++			output[bit / 8] |= static_cast<unsigned char>(1U << (bit % 8));
++		}
++		bit++;
++	}
++	for (UINT32 index : input_layout.common) {
++		BurnInputInfo info = {};
++		if (!get_input_info(index, info, nullptr, 0)) {
++			return false;
++		}
++		if (is_network_common(info.szName) && *info.pVal) {
++			output[bit / 8] |= static_cast<unsigned char>(1U << (bit % 8));
++		}
++		bit++;
++	}
++	std::size_t offset = input_layout.bit_bytes;
++	for (UINT32 index : input_layout.dips) {
++		BurnInputInfo info = {};
++		if (!get_input_info(index, info, nullptr, 0)) {
++			return false;
++		}
++		output[offset++] = *info.pVal;
++	}
++	return true;
++}
++
++bool apply_inputs(const unsigned char* inputs)
++{
++	for (int player = 0; player < 2; player++) {
++		const unsigned char* player_input = inputs + player * input_size;
++		for (std::size_t bit = 0; bit < input_layout.players[player].size(); bit++) {
++			BurnInputInfo info = {};
++			if (!get_input_info(input_layout.players[player][bit], info, nullptr, 0)) {
++				return false;
++			}
++			*info.pVal = (player_input[bit / 8] & (1U << (bit % 8))) ? 1 : 0;
++		}
++	}
++	for (std::size_t i = 0; i < input_layout.common.size(); i++) {
++		BurnInputInfo info = {};
++		if (!get_input_info(input_layout.common[i], info, nullptr, 0)) {
++			return false;
++		}
++		const std::size_t bit = input_layout.players[0].size() + i;
++		*info.pVal = is_network_common(info.szName)
++			&& (inputs[bit / 8] & (1U << (bit % 8))) ? 1 : 0;
++	}
++	std::size_t dip_offset = input_layout.bit_bytes;
++	for (std::size_t i = 0; i < input_layout.dips.size(); i++) {
++		BurnInputInfo info = {};
++		if (!get_input_info(input_layout.dips[i], info, nullptr, 0)) {
++			return false;
++		}
++		*info.pVal = inputs[dip_offset + i] & inputs[input_size + dip_offset + i];
++	}
++	return true;
++}
++
++bool synchronize_inputs(std::vector<unsigned char>& inputs)
++{
++	int disconnect_flags = 0;
++	const GGPOErrorCode result = ggpo_synchronize_input(
++		session,
++		inputs.data(),
++		static_cast<int>(inputs.size()),
++		&disconnect_flags);
++	if (!GGPO_SUCCEEDED(result)) {
++		if (result != GGPO_ERRORCODE_NOT_SYNCHRONIZED) {
++			std::fprintf(stderr, "GGPO: synchronize input failed (%d).\n", result);
++		}
++		return false;
++	}
++	if (disconnect_flags) {
++		std::fprintf(stderr, "GGPO: player disconnect flags: %d.\n", disconnect_flags);
++	}
++	return apply_inputs(inputs.data());
++}
++
++bool __cdecl begin_game(const char*)
++{
++	return true;
++}
++
++bool __cdecl save_game_state(unsigned char** buffer, int* length, int* checksum, int)
++{
++	if (!buffer || !length || !checksum) {
++		return false;
++	}
++
++	UINT8* state = nullptr;
++	INT32 state_size = 0;
++	if (BurnStateCompress(&state, &state_size, 1) || !state || state_size <= 0) {
++		std::free(state);
++		return false;
++	}
++
++	const std::size_t total_size = sizeof(StateHeader) + static_cast<std::size_t>(state_size);
++	auto* result = static_cast<unsigned char*>(std::malloc(total_size));
++	if (!result) {
++		std::free(state);
++		return false;
++	}
++
++	const StateHeader header = {
++		STATE_MAGIC,
++		nCurrentFrame,
++		static_cast<UINT32>(state_size),
++	};
++	std::memcpy(result, &header, sizeof(header));
++	std::memcpy(result + sizeof(header), state, static_cast<std::size_t>(state_size));
++	std::free(state);
++
++	UINT32 hash = 2166136261U;
++	for (std::size_t i = 0; i < total_size; i++) {
++		hash = (hash ^ result[i]) * 16777619U;
++	}
++	*buffer = result;
++	*length = static_cast<int>(total_size);
++	*checksum = static_cast<int>(hash);
++	return true;
++}
++
++bool __cdecl load_game_state(unsigned char* buffer, int length)
++{
++	if (!buffer || length < static_cast<int>(sizeof(StateHeader))) {
++		return false;
++	}
++
++	StateHeader header = {};
++	std::memcpy(&header, buffer, sizeof(header));
++	const std::size_t state_size = static_cast<std::size_t>(length) - sizeof(header);
++	if (header.magic != STATE_MAGIC || header.state_size != state_size) {
++		return false;
++	}
++	if (BurnStateDecompress(buffer + sizeof(header), static_cast<INT32>(state_size), 1)) {
++		return false;
++	}
++	nCurrentFrame = header.frame;
++	return true;
++}
++
++bool __cdecl log_game_state(char*, unsigned char*, int)
++{
++	return true;
++}
++
++void __cdecl free_buffer(void* buffer)
++{
++	std::free(buffer);
++}
++
++bool __cdecl advance_frame(int)
++{
++	if (!session) {
++		return false;
++	}
++	std::vector<unsigned char> inputs(static_cast<std::size_t>(input_size) * 2);
++	if (!synchronize_inputs(inputs)) {
++		return false;
++	}
++
++	UINT8* old_draw = pBurnDraw;
++	INT16* old_sound = pBurnSoundOut;
++	pBurnDraw = nullptr;
++	pBurnSoundOut = nullptr;
++	nCurrentFrame++;
++	BurnDrvFrame();
++	pBurnDraw = old_draw;
++	pBurnSoundOut = old_sound;
++
++	const GGPOErrorCode result = ggpo_advance_frame(session);
++	if (!GGPO_SUCCEEDED(result)) {
++		std::fprintf(stderr, "GGPO: rollback frame advance failed (%d).\n", result);
++		return false;
++	}
++	return true;
++}
++
++bool __cdecl on_event(GGPOEvent* event)
++{
++	if (!event) {
++		return false;
++	}
++	switch (event->code) {
++		case GGPO_EVENTCODE_CONNECTED_TO_PEER:
++			std::fprintf(stderr, "GGPO: peer connected.\n");
++			break;
++		case GGPO_EVENTCODE_SYNCHRONIZING_WITH_PEER:
++			std::fprintf(stderr, "GGPO: synchronizing with peer (%d/%d).\n",
++				event->u.synchronizing.count, event->u.synchronizing.total);
++			break;
++		case GGPO_EVENTCODE_SYNCHRONIZED_WITH_PEER:
++			std::fprintf(stderr, "GGPO: peer synchronized.\n");
++			break;
++		case GGPO_EVENTCODE_RUNNING:
++			std::fprintf(stderr, "GGPO: session is running.\n");
++			break;
++		case GGPO_EVENTCODE_DISCONNECTED_FROM_PEER:
++			std::fprintf(stderr, "GGPO: peer disconnected.\n");
++			break;
++		case GGPO_EVENTCODE_CONNECTION_INTERRUPTED:
++			std::fprintf(stderr, "GGPO: connection interrupted.\n");
++			break;
++		case GGPO_EVENTCODE_CONNECTION_RESUMED:
++			std::fprintf(stderr, "GGPO: connection resumed.\n");
++			break;
++		default:
++			break;
++	}
++	return true;
++}
++
++}
++
++bool FightcadeNetplayStart(
++	const char* game,
++	std::uint16_t local_port,
++	const char* remote_ip,
++	std::uint16_t remote_port,
++	std::uint8_t player_id,
++	int frame_delay,
++	char* error,
++	std::size_t error_size)
++{
++	if (session || !game || !*game || !local_port || !remote_ip || !remote_port || player_id > 1) {
++		set_error(error, error_size, "Invalid or duplicate Fightcade GGPO session parameters.");
++		return false;
++	}
++	if (frame_delay < 0 || frame_delay > GGPO_MAX_PREDICTION_FRAMES) {
++		set_error(error, error_size, "Fightcade requested a frame delay outside GGPO's supported range.");
++		return false;
++	}
++
++	in_addr remote_address = {};
++	if (inet_pton(AF_INET, remote_ip, &remote_address) != 1) {
++		set_error(error, error_size, "The GGPO peer address must be IPv4.");
++		return false;
++	}
++	if (!build_input_map(error, error_size)) {
++		return false;
++	}
++
++	GGPOSessionCallbacks callbacks = {};
++	callbacks.begin_game = begin_game;
++	callbacks.save_game_state = save_game_state;
++	callbacks.load_game_state = load_game_state;
++	callbacks.log_game_state = log_game_state;
++	callbacks.free_buffer = free_buffer;
++	callbacks.advance_frame = advance_frame;
++	callbacks.on_event = on_event;
++
++	GGPOSession* new_session = nullptr;
++	GGPOErrorCode result = ggpo_start_session(
++		&new_session,
++		&callbacks,
++		game,
++		2,
++		input_size,
++		local_port);
++	if (!GGPO_SUCCEEDED(result) || !new_session) {
++		set_error(error, error_size, "GGPO could not create the peer-to-peer session.");
++		return false;
++	}
++
++	GGPOPlayer local = {};
++	local.size = sizeof(local);
++	local.type = GGPO_PLAYERTYPE_LOCAL;
++	local.player_num = static_cast<int>(player_id) + 1;
++	result = ggpo_add_player(new_session, &local, &local_handle);
++	if (!GGPO_SUCCEEDED(result)) {
++		ggpo_close_session(new_session);
++		local_handle = GGPO_INVALID_HANDLE;
++		set_error(error, error_size, "GGPO could not register the local player.");
++		return false;
++	}
++
++	GGPOPlayer remote = {};
++	remote.size = sizeof(remote);
++	remote.type = GGPO_PLAYERTYPE_REMOTE;
++	remote.player_num = 2 - static_cast<int>(player_id);
++	std::snprintf(remote.u.remote.ip_address, sizeof(remote.u.remote.ip_address), "%s", remote_ip);
++	remote.u.remote.port = remote_port;
++	GGPOPlayerHandle remote_handle = GGPO_INVALID_HANDLE;
++	result = ggpo_add_player(new_session, &remote, &remote_handle);
++	if (!GGPO_SUCCEEDED(result)) {
++		ggpo_close_session(new_session);
++		local_handle = GGPO_INVALID_HANDLE;
++		set_error(error, error_size, "GGPO could not register the remote player.");
++		return false;
++	}
++
++	result = ggpo_set_frame_delay(new_session, local_handle, frame_delay);
++	if (!GGPO_SUCCEEDED(result)) {
++		ggpo_close_session(new_session);
++		local_handle = GGPO_INVALID_HANDLE;
++		set_error(error, error_size, "GGPO rejected the Fightcade frame delay.");
++		return false;
++	}
++	result = ggpo_set_disconnect_timeout(new_session, 3000);
++	if (!GGPO_SUCCEEDED(result)) {
++		ggpo_close_session(new_session);
++		local_handle = GGPO_INVALID_HANDLE;
++		set_error(error, error_size, "GGPO could not configure the disconnect timeout.");
++		return false;
++	}
++	result = ggpo_set_disconnect_notify_start(new_session, 1000);
++	if (!GGPO_SUCCEEDED(result)) {
++		ggpo_close_session(new_session);
++		local_handle = GGPO_INVALID_HANDLE;
++		set_error(error, error_size, "GGPO could not configure disconnect notifications.");
++		return false;
++	}
++
++	session = new_session;
++	nCurrentFrame = 0;
++	kNetGame = 1;
++	std::fprintf(stderr, "GGPO: started %s on UDP %u, local player %u, delay %d, %zu controls.\n",
++		game, local_port, static_cast<unsigned int>(player_id), frame_delay, input_layout.players[0].size());
++	return true;
++}
++
++void FightcadeNetplayShutdown()
++{
++	if (session) {
++		ggpo_close_session(session);
++		session = nullptr;
++	}
++	local_handle = GGPO_INVALID_HANDLE;
++	input_size = 0;
++	input_layout = {};
++	kNetGame = 0;
++}
++
++bool FightcadeNetplayActive()
++{
++	return session != nullptr;
++}
++
++void FightcadeNetplayIdle(int timeout_ms)
++{
++	if (session) {
++		const GGPOErrorCode result = ggpo_idle(session, timeout_ms);
++		if (!GGPO_SUCCEEDED(result)) {
++			std::fprintf(stderr, "GGPO: network poll failed (%d).\n", result);
++		}
++	}
++}
++
++bool FightcadeNetplayPrepareFrame()
++{
++	if (!session || local_handle == GGPO_INVALID_HANDLE) {
++		return false;
++	}
++	std::vector<unsigned char> local_input(static_cast<std::size_t>(input_size));
++	if (!capture_input(local_input.data())) {
++		std::fprintf(stderr, "GGPO: failed to read FBNeo player inputs.\n");
++		return false;
++	}
++
++	const GGPOErrorCode add_result = ggpo_add_local_input(
++		session,
++		local_handle,
++		local_input.data(),
++		input_size);
++	if (!GGPO_SUCCEEDED(add_result)) {
++		if (add_result != GGPO_ERRORCODE_NOT_SYNCHRONIZED) {
++			std::fprintf(stderr, "GGPO: local input submission failed (%d).\n", add_result);
++		}
++		return false;
++	}
++
++	std::vector<unsigned char> inputs(static_cast<std::size_t>(input_size) * 2);
++	return synchronize_inputs(inputs);
++}
++
++bool FightcadeNetplayCompleteFrame()
++{
++	if (!session) {
++		return false;
++	}
++	const GGPOErrorCode result = ggpo_advance_frame(session);
++	if (!GGPO_SUCCEEDED(result)) {
++		std::fprintf(stderr, "GGPO: frame advance failed (%d).\n", result);
++		return false;
++	}
++	return true;
++}
+diff --git a/src/burner/qt/fightcade_ggpo.h b/src/burner/qt/fightcade_ggpo.h
+new file mode 100644
+index 0000000..eb06cf9
+--- /dev/null
++++ b/src/burner/qt/fightcade_ggpo.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++bool FightcadeNetplayStart(
++    const char* game,
++    std::uint16_t local_port,
++    const char* remote_ip,
++    std::uint16_t remote_port,
++    std::uint8_t player_id,
++    int frame_delay,
++    char* error,
++    std::size_t error_size);
++void FightcadeNetplayShutdown();
++bool FightcadeNetplayActive();
++void FightcadeNetplayIdle(int timeout_ms);
++bool FightcadeNetplayPrepareFrame();
++bool FightcadeNetplayCompleteFrame();
+diff --git a/src/burner/qt/main.cpp b/src/burner/qt/main.cpp
+index fa347b1..d2d059b 100644
+--- a/src/burner/qt/main.cpp
++++ b/src/burner/qt/main.cpp
+@@ -11,6 +11,7 @@
+ #include "inp_qt.h"
+ #include "scrn_qt.h"
+ #include "menu_qt.h"
++#include "fightcade_ggpo.h"
+ 
+ #include <unistd.h>
+ #include <sys/stat.h>
+@@ -509,12 +510,47 @@ int main(int argc, char** argv)
+ 
+ 	QStringList RomPaths;
+ 	QByteArray szGame, szOpt2, szIps, szRomdata;
++	QByteArray quarkDirectGame, quarkDirectIp;
++	UINT16 quarkLocalPort = 0, quarkRemotePort = 0;
++	UINT8 quarkPlayerId = 0;
++	INT32 quarkFrameDelay = 0;
++	bool bQuarkDirect = false;
+ 	bool bIps = false;
+ 	INT32 nOptX = 0, nOptY = 0;
+ 	const QStringList Args = QCoreApplication::arguments();
+ 	for (qsizetype a = 1; a < Args.size(); a++) {
+ 		if (Args[a] == QStringLiteral("--rompath") && a + 1 < Args.size()) {
+ 			RomPaths << QFileInfo(Args[++a]).absoluteFilePath();
++		} else if (Args[a] == QStringLiteral("--quark-direct")) {
++			if (bQuarkDirect || a + 1 >= Args.size()) {
++				fprintf(stderr, "Invalid or duplicate --quark-direct route.\n");
++				return 2;
++			}
++			const QStringList fields = Args[++a].split(QLatin1Char(','));
++			bool localPortOk = false, remotePortOk = false, playerIdOk = false, delayOk = false, rankedOk = false;
++			const uint localPort = fields.size() == 8 ? fields[2].toUInt(&localPortOk) : 0;
++			const uint remotePort = fields.size() == 8 ? fields[4].toUInt(&remotePortOk) : 0;
++			const uint playerId = fields.size() == 8 ? fields[5].toUInt(&playerIdOk) : 0;
++			const uint frameDelay = fields.size() == 8 ? fields[6].toUInt(&delayOk) : 0;
++			const uint ranked = fields.size() == 8 ? fields[7].toUInt(&rankedOk) : 0;
++			if (fields.size() != 8 || fields[0] != QStringLiteral("quark:direct")
++				|| fields[1].isEmpty() || fields[3].isEmpty()
++				|| !localPortOk || localPort == 0 || localPort > 65535
++				|| !remotePortOk || remotePort == 0 || remotePort > 65535
++				|| !playerIdOk || playerId > 1
++				|| !delayOk || frameDelay > 8
++				|| !rankedOk || ranked > 1) {
++				fprintf(stderr, "Invalid --quark-direct route parameters.\n");
++				return 2;
++			}
++			bQuarkDirect = true;
++			quarkDirectGame = fields[1].toUtf8();
++			quarkDirectIp = fields[3].toLatin1();
++			quarkLocalPort = static_cast<UINT16>(localPort);
++			quarkRemotePort = static_cast<UINT16>(remotePort);
++			quarkPlayerId = static_cast<UINT8>(playerId);
++			quarkFrameDelay = static_cast<INT32>(frameDelay);
++			szGame = quarkDirectGame;
+ 		} else if (Args[a] == QStringLiteral("-romdata") && a + 1 < Args.size()) {
+ 			szRomdata = Args[++a].toUtf8();
+ 		} else if (Args[a].startsWith(QStringLiteral("-ips"))) {
+@@ -578,7 +614,30 @@ int main(int argc, char** argv)
+ 			bprintf(PRINT_NORMAL, _T("  * No game running - right-click the window (or Ctrl+Enter) for the menu. Usage: fbneo [--rompath <dir>]... <game> [-w | -a]\n"));
+ 		}
+ 		MediaInit();
+-		RunMessageLoop();
++		if (bQuarkDirect) {
++			if (!bDrvOkay) {
++				bprintf(PRINT_ERROR, _T("Fightcade netplay requires a loaded game.\n"));
++				nRet = 1;
++			} else {
++				char error[256] = {};
++				if (!FightcadeNetplayStart(
++					quarkDirectGame.constData(),
++					quarkLocalPort,
++					quarkDirectIp.constData(),
++					quarkRemotePort,
++					quarkPlayerId,
++					quarkFrameDelay,
++					error,
++					sizeof(error))) {
++					bprintf(PRINT_ERROR, _T("Fightcade netplay failed to start: %s\n"), error);
++					nRet = 1;
++				}
++			}
++		}
++		if (!nRet) {
++			RunMessageLoop();
++		}
++		FightcadeNetplayShutdown();
+ 	}
+ 
+ 	NeoCDZRateChangeback();
+diff --git a/src/burner/qt/meson.build b/src/burner/qt/meson.build
+index c081d14..513013f 100644
+--- a/src/burner/qt/meson.build
++++ b/src/burner/qt/meson.build
+@@ -33,6 +33,7 @@ frontend_sources = files(
+     'romdata_mgr.cpp',
+     'roms.cpp',
+     'run.cpp',
++    'fightcade_ggpo.cpp',
+     'scrn.cpp',
+     'sfactd.cpp',
+     'shaderparams.cpp',
+@@ -83,6 +84,7 @@ frontend_dep = declare_dependency(
+         '../../dep/libs/plutosvg',
+         '../../dep/libs/libspng',
+         '../../dep/libs/librashader',
++        '../../../../../vendor/ggpo-sys/libggpo/src/include',
+     ),
+     dependencies: [qt6_dep, sdl3_dep],
+     compile_args: meson.get_compiler('cpp').get_id() == 'clang' ? meson.get_compiler('cpp').get_supported_arguments(['-Wno-register']) : [],
+diff --git a/src/burner/qt/run.cpp b/src/burner/qt/run.cpp
+index 569d280..531a159 100644
+--- a/src/burner/qt/run.cpp
++++ b/src/burner/qt/run.cpp
+@@ -6,6 +6,7 @@
+ #include "scrn_qt.h"
+ #include "inp_qt.h"
+ #include "menu_qt.h"
++#include "fightcade_ggpo.h"
+ 
+ #include <time.h>
+ 
+@@ -471,6 +472,10 @@ INT32 RunFrame(INT32 bDraw, INT32 bPause)
+ {
+ 	static INT32 bPrevPause = 0;
+ 	static INT32 bPrevDraw = 0;
++	const bool bFightcadeNetplay = FightcadeNetplayActive();
++	if (bFightcadeNetplay) {
++		FightcadeNetplayIdle(0);
++	}
+ 
+ 	if (bShowFPS) DisplayFPSCheckState();
+ 
+@@ -484,7 +489,7 @@ INT32 RunFrame(INT32 bDraw, INT32 bPause)
+ 	}
+ 
+ 	flippy++;
+-	if (nSlowMo) {
++	if (nSlowMo && !bFightcadeNetplay) {
+ 		if (nSlowMo == 1) {	if ((flippy % 4) == 0) return 0; }
+ 		else if ((flippy % ((nSlowMo-1) * 2)) < (((nSlowMo-1) * 2) - 1)) return 0;
+ 	}
+@@ -502,10 +507,20 @@ INT32 RunFrame(INT32 bDraw, INT32 bPause)
+ 		const bool bFrameTiming = bShowFPS && bShowFrameTime;
+ 		const INT64 nFrameStart = bFrameTiming ? AppTimeNs() : 0;
+ 
+-		nFramesEmulated++;
+-		nCurrentFrame++;
++		bool bNetplayFrameReady = true;
+ 
+-		if (nReplayStatus == 2) {
++		if (bFightcadeNetplay) {
++			nCurrentFrame++;
++			GetInput(true);
++			bNetplayFrameReady = FightcadeNetplayPrepareFrame();
++			if (bNetplayFrameReady) {
++				nFramesEmulated++;
++			} else {
++				nCurrentFrame--;
++			}
++		} else if (nReplayStatus == 2) {
++			nFramesEmulated++;
++			nCurrentFrame++;
+ 			GetInput(false);
+ 			if (ReplayInput()) {
+ 				SetPauseMode(1);
+@@ -515,19 +530,28 @@ INT32 RunFrame(INT32 bDraw, INT32 bPause)
+ 				return 0;
+ 			}
+ 		} else {
++			nFramesEmulated++;
++			nCurrentFrame++;
+ 			GetInput(true);
+ 		}
+ 
+-		if (nReplayStatus == 1) {
++		if (!bFightcadeNetplay && nReplayStatus == 1) {
+ 			RecordInput();
+ 		}
+ 
++		if (!bNetplayFrameReady) {
++			bPrevPause = bPause;
++			if (bDraw & FFWD_GHOST_FRAME) bDraw = 0;
++			bPrevDraw = bDraw;
++			return 0;
++		}
++
+ 		if (bDraw) {
+ 			if ((bDraw & FFWD_GHOST_FRAME) == 0)
+ 				nFramesRendered++;
+ 
+-			if (!bRunAhead || (BurnDrvGetFlags() & BDF_RUNAHEAD_DISABLED) || bAppDoFast) {
+-				if (VidFrame()) {
++			if (!bRunAhead || (BurnDrvGetFlags() & BDF_RUNAHEAD_DISABLED) || bAppDoFast || bFightcadeNetplay) {
++				if (VidFrame() || bFightcadeNetplay) {
+ 
+ 					pBurnDraw = NULL;
+ 					BurnDrvFrame();
+@@ -558,6 +582,11 @@ INT32 RunFrame(INT32 bDraw, INT32 bPause)
+ 			BurnDrvFrame();
+ 		}
+ 
++		if (bFightcadeNetplay && !FightcadeNetplayCompleteFrame()) {
++			bprintf(PRINT_ERROR, _T("GGPO failed to advance the game frame; pausing netplay.\n"));
++			bRunPause = 1;
++		}
++
+ 		if (kNetGame == 0) {
+ 			StateRewindDoFrame(macroSystemRewind || bAppDoRewind, macroSystemRewindCancel, bRunPause);
+ 		}
+@@ -644,6 +673,7 @@ static INT32 RunGetNextSound(INT32 bDraw)
+ INT32 RunIdle()
+ {
+ 	INT32 nTime, nCount;
++	FightcadeNetplayIdle(0);
+ 
+ 	if (bAudPlaying) {
+ 		AudSoundCheck();

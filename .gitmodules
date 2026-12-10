@@ -1,0 +1,3 @@
+[submodule "vendor/fbneo"]
+	path = vendor/fbneo
+	url = https://github.com/finalburnneo/FBNeo.git

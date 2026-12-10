@@ -1,0 +1,97 @@
+diff --git a/src/burner/qt/main.cpp b/src/burner/qt/main.cpp
+index fa347b1..99306d9 100644
+--- a/src/burner/qt/main.cpp
++++ b/src/burner/qt/main.cpp
+@@ -3,6 +3,7 @@
+ #include <QTimer>
+ #include <QByteArray>
+ #include <QDir>
++#include <QFile>
+ #include <QFileInfo>
+ #include <QStringList>
+ #include <QStandardPaths>
+@@ -114,17 +115,53 @@ static void MakeVersionString()
+ }
+ 
+ static QString AppBaseDirectory()
++{
++	return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/fightcade/emulator/fbneo");
++}
++
++static QString LegacyAppBaseDirectory()
+ {
+ 	return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/fbneo-qt6");
+ }
+ 
+-static void AppDirectory()
++static void LinkLegacyDirectories(const QString& szBase)
++{
++	const QString szLegacyBase = LegacyAppBaseDirectory();
++	static const QStringList szDirs = {
++		QStringLiteral("config"),
++		QStringLiteral("roms"),
++		QStringLiteral("support"),
++		QStringLiteral("recordings"),
++		QStringLiteral("savestates"),
++		QStringLiteral("screenshots"),
++		QStringLiteral("avi"),
++		QStringLiteral("cdiso"),
++		QStringLiteral("neocdiso"),
++		QStringLiteral("ui"),
++	};
++
++	for (const QString& szName : szDirs) {
++		const QString szSource = QDir(szLegacyBase).filePath(szName);
++		const QString szDestination = QDir(szBase).filePath(szName);
++		if (!QFileInfo::exists(szDestination) && QFileInfo(szSource).isDir() && !QFile::link(szSource, szDestination)) {
++			qWarning().noquote() << QStringLiteral("Could not preserve legacy FBNeo directory %1 at %2")
++				.arg(szSource, szDestination);
++		}
++	}
++}
++
++static bool AppDirectory()
+ {
+ 	const QString szBase = AppBaseDirectory();
+-	QDir().mkpath(szBase);
++	if (!QDir().mkpath(szBase)) {
++		fprintf(stderr, "Could not create the FBNeo data directory: %s\n", szBase.toUtf8().constData());
++		return false;
++	}
++	LinkLegacyDirectories(szBase);
+ 	QByteArray szDir = szBase.toUtf8();
+ 	if (chdir(szDir.constData())) {
+-		bprintf(PRINT_ERROR, _T("*** Couldn't change to the application directory %s\n"), szDir.constData());
++		fprintf(stderr, "Could not change to the FBNeo data directory: %s\n", szDir.constData());
++		return false;
+ 	}
+ 
+ 	static const TCHAR* szDirs[] = {
+@@ -137,10 +174,16 @@ static void AppDirectory()
+ 		_T("roms"),
+ 		_T("savestates"),
+ 		_T("screenshots"),
++		_T("avi"),
++		_T("cdiso"),
++		_T("neocdiso"),
++		_T("ui"),
++		_T("ui/shaders"),
+ 	};
+ 	for (const TCHAR* szName : szDirs) {
+ 		mkdir(szName, 0755);
+ 	}
++	return true;
+ }
+ 
+ static TCHAR szConfigRomPaths[DIRS_MAX][MAX_PATH];
+@@ -547,7 +590,9 @@ int main(int argc, char** argv)
+ 
+ 	MakeVersionString();
+ 
+-	AppDirectory();
++	if (!AppDirectory()) {
++		return 1;
++	}
+ 
+ 	if (AppInit()) {
+ 		return 1;
